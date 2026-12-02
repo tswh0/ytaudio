@@ -314,7 +314,6 @@ finish_job() {
       "${ffmpeg_audio_args[@]}" \
       -c:v mjpeg -q:v 2 \
       -vf "crop='min(iw,ih)':'min(iw,ih)'" \
-      -frames:v 1 \
       -disposition:v:0 attached_pic \
       "${metadata_args[@]}" \
       -movflags +faststart \
