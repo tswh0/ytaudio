@@ -1,0 +1,28 @@
+services:
+  ytaudio:
+    build: .
+    restart: unless-stopped
+    init: true
+    user: "${UID:-10001}:${GID:-10001}"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    cpus: 2
+    mem_limit: 2g
+    memswap_limit: 2g
+    pids_limit: 128
+    ports:
+      - "127.0.0.1:${PORT:-8080}:8080"
+    environment:
+      OUTPUT_DIR: /output
+      MAX_CONCURRENT: "${MAX_CONCURRENT:-2}"
+      MAX_JOBS: "${MAX_JOBS:-20}"
+      MAX_DURATION: "${MAX_DURATION:-10800}"
+      RATE_LIMIT: "${RATE_LIMIT:-15}"
+      COOKIES_FILE: "${COOKIES_FILE:-}"
+    volumes:
+      - "${OUTPUT_DIR:-./downloads}:/output"
+    tmpfs:
+      - /tmp:size=2g

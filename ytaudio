@@ -27,7 +27,6 @@ detach_run() {
   local log_path=$1
   shift
   python3 - "$log_path" "$@" <<'PY'
-import os
 import subprocess
 import sys
 
@@ -46,8 +45,8 @@ print(proc.pid)
 PY
 }
 
-extract_metadata() {
-  python3 - "$1" <<'PY'
+extract_metadata_json() {
+  python3 - "$1" "${2:-0}" <<'PY'
 import json
 import re
 import sys
@@ -55,6 +54,18 @@ from urllib.parse import urlparse
 
 with open(sys.argv[1], "r", encoding="utf-8") as fh:
     data = json.load(fh)
+
+max_duration = int(sys.argv[2] or 0)
+if data.get("_type") == "playlist":
+    sys.stderr.write("ytaudio: playlists are not supported\n")
+    sys.exit(1)
+if data.get("is_live"):
+    sys.stderr.write("ytaudio: live streams are not supported\n")
+    sys.exit(1)
+duration = data.get("duration")
+if max_duration > 0 and isinstance(duration, (int, float)) and duration > max_duration:
+    sys.stderr.write(f"ytaudio: track exceeds max duration ({max_duration}s)\n")
+    sys.exit(1)
 
 def clean(key):
     val = data.get(key)
@@ -109,7 +120,36 @@ if artist and " - " in song:
     if prefix.strip().lower() == artist.lower() and rest.strip():
         song = rest.strip()
 
-sys.stdout.write(f"{song}\0{artist}\0{album}\0{genre}\0")
+thumbnail = clean("thumbnail")
+if not thumbnail:
+    thumbs = data.get("thumbnails")
+    if isinstance(thumbs, list):
+        for item in reversed(thumbs):
+            if isinstance(item, dict) and isinstance(item.get("url"), str):
+                thumbnail = item["url"].strip()
+                break
+
+print(json.dumps({
+    "song": song,
+    "artist": artist,
+    "album": album,
+    "genre": genre,
+    "thumbnail": thumbnail,
+    "duration": duration if isinstance(duration, (int, float)) else None,
+    "extractor": extractor,
+}))
+PY
+}
+
+extract_metadata() {
+  local meta_json
+  meta_json=$(extract_metadata_json "$1" "${MAX_DURATION:-0}")
+  python3 - "$meta_json" <<'PY'
+import json
+import sys
+
+d = json.loads(sys.argv[1])
+sys.stdout.write(f"{d['song']}\0{d['artist']}\0{d['album']}\0{d['genre']}\0")
 PY
 }
 
@@ -137,6 +177,64 @@ prompt_with_default() {
     read -r -p "$prompt: " reply
     printf '%s' "$reply"
   fi
+}
+
+build_downloader_args() {
+  downloader_args=(yt-dlp --no-playlist --playlist-items 1)
+  if command -v node >/dev/null 2>&1; then
+    downloader_args+=(--js-runtimes node)
+  fi
+  if [[ -n "${COOKIES_FILE:-}" && -r "${COOKIES_FILE:-}" ]]; then
+    downloader_args+=(--cookies "$COOKIES_FILE")
+  fi
+}
+
+start_download() {
+  local workdir=$1
+  local info_json="$workdir/info.json"
+  local dl_log="$workdir/dl.log"
+  local dl_exit_file="$workdir/dl.exit"
+  local audio_base="$workdir/audio"
+  local thumb_base="$workdir/thumb"
+
+  detach_run "$dl_log" bash -c 'exit_file=$1; shift; "$@"; status=$?; printf "%s\n" "$status" >"$exit_file.tmp" && mv -f "$exit_file.tmp" "$exit_file"' _ "$dl_exit_file" \
+    "${downloader_args[@]}" \
+    --load-info-json "$info_json" \
+    --format 'bestaudio[ext=m4a]/bestaudio' \
+    --write-thumbnail \
+    --output "$audio_base.%(ext)s" \
+    --output "thumbnail:$thumb_base.%(ext)s"
+}
+
+stage_job() {
+  local workdir=$1
+  local url=$2
+
+  need_cmd yt-dlp
+  need_cmd ffmpeg
+  need_cmd python3
+  build_downloader_args
+
+  local info_json="$workdir/info.json"
+  "${downloader_args[@]}" \
+    --format 'bestaudio[ext=m4a]/bestaudio' \
+    --dump-json "$url" >"$info_json"
+
+  local meta_json
+  meta_json=$(extract_metadata_json "$info_json" "${MAX_DURATION:-0}")
+
+  local dl_pid
+  dl_pid=$(start_download "$workdir")
+  printf '%s\n' "$dl_pid" >"$workdir/dl.pid"
+
+  python3 - "$meta_json" "$dl_pid" <<'PY'
+import json
+import sys
+
+d = json.loads(sys.argv[1])
+d["dl_pid"] = int(sys.argv[2])
+print(json.dumps(d))
+PY
 }
 
 finish_job() {
@@ -221,9 +319,20 @@ finish_job() {
       "$tagged"
   fi
 
-  mv -f "$tagged" "$output"
+  local out_dir
+  out_dir=$(dirname "$output")
+  local tmp_out="$out_dir/.ytaudio.$$.tmp"
+  cp "$tagged" "$tmp_out"
+  mv -f "$tmp_out" "$output"
   printf '[%s] Saved: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$output"
 }
+
+if [[ "${1:-}" == "--stage" ]]; then
+  shift
+  [[ $# -eq 2 ]] || die "--stage requires WORKDIR URL"
+  stage_job "$1" "$2"
+  exit 0
+fi
 
 if [[ "${1:-}" == "--finish" ]]; then
   shift
@@ -266,10 +375,7 @@ need_cmd ffmpeg
 need_cmd python3
 
 script_path=$(python3 -c 'import os, shutil, sys; p = sys.argv[1]; print(os.path.abspath(shutil.which(p) or p))' "$0")
-downloader_args=(yt-dlp --no-playlist)
-if command -v node >/dev/null 2>&1; then
-  downloader_args+=(--js-runtimes node)
-fi
+build_downloader_args
 
 url=$1
 dl_pid=""
@@ -283,23 +389,13 @@ cleanup() {
 trap cleanup EXIT
 
 info_json="$workdir/info.json"
-dl_log="$workdir/dl.log"
-dl_exit_file="$workdir/dl.exit"
-audio_base="$workdir/audio"
-thumb_base="$workdir/thumb"
 
 printf 'Reading metadata...\n' >&2
 "${downloader_args[@]}" \
   --format 'bestaudio[ext=m4a]/bestaudio' \
   --dump-json "$url" >"$info_json"
 
-dl_pid=$(detach_run "$dl_log" bash -c 'exit_file=$1; shift; "$@"; status=$?; printf "%s\n" "$status" >"$exit_file.tmp" && mv -f "$exit_file.tmp" "$exit_file"' _ "$dl_exit_file" \
-  "${downloader_args[@]}" \
-  --load-info-json "$info_json" \
-  --format 'bestaudio[ext=m4a]/bestaudio' \
-  --write-thumbnail \
-  --output "$audio_base.%(ext)s" \
-  --output "thumbnail:$thumb_base.%(ext)s")
+dl_pid=$(start_download "$workdir")
 
 {
   IFS= read -r -d '' default_song

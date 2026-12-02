@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>ytaudio</title>
+  <link rel="icon" href="/static/icons/favicon.ico" sizes="48x48">
+  <link rel="icon" href="/static/icons/favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
+  <link rel="manifest" href="/static/icons/site.webmanifest">
+  <meta name="theme-color" content="#e03e1a">
+  <link rel="stylesheet" href="/static/oat.min.css">
+  <link rel="stylesheet" href="/static/page.css">
+  <script src="/static/oat.min.js" defer></script>
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <main class="shell">
+    <article class="card">
+      <header class="brand">
+        <div class="brand-row">
+          <svg class="mark" viewBox="0 0 256 256" width="28" height="28" aria-hidden="true">
+            <path fill="currentColor" d="M 16 128 L 96 48 L 146 48 L 146 172 L 152 172 L 196 128 L 240 128 L 160 208 L 110 208 L 110 84 L 104 84 L 60 128 Z"/>
+          </svg>
+          <h1>ytaudio</h1>
+        </div>
+        <p class="tagline">YouTube &amp; SoundCloud to tagged .m4a</p>
+      </header>
+
+      <form id="url-form" class="vstack gap-4" novalidate>
+        <label data-field>
+          <span>Track URL</span>
+          <div class="input-row">
+            <input id="url-input" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://soundcloud.com/... or youtu.be/..." required>
+            <button type="button" id="paste-btn" class="outline small">Paste</button>
+          </div>
+        </label>
+        <button type="submit" id="fetch-btn">Fetch track</button>
+      </form>
+
+      <form id="tag-form" class="vstack gap-4" hidden novalidate>
+        <div class="track-preview">
+          <img id="cover-img" class="cover" alt="" width="64" height="64" hidden>
+          <div class="track-meta">
+            <span id="source-badge" class="badge"></span>
+            <span id="duration-text" class="meta-mono"></span>
+          </div>
+        </div>
+
+        <label data-field>
+          <span>Title</span>
+          <input id="song-input" type="text" maxlength="200" autocomplete="off" required>
+        </label>
+
+        <label data-field>
+          <span>Artist</span>
+          <input id="artist-input" type="text" maxlength="200" autocomplete="off">
+        </label>
+
+        <label data-field>
+          <span>Genre</span>
+          <input id="genre-input" type="text" maxlength="200" autocomplete="off" placeholder="Optional">
+        </label>
+
+        <div class="actions">
+          <button type="button" id="cancel-btn" class="outline">Back</button>
+          <button type="submit" id="save-btn">Save .m4a</button>
+        </div>
+      </form>
+
+      <section id="progress-panel" class="status-panel" hidden aria-live="polite">
+        <p id="progress-text" class="status-line">Downloading &amp; tagging…</p>
+        <div class="meter" aria-hidden="true"><div class="meter-fill"></div></div>
+      </section>
+
+      <section id="done-panel" class="status-panel" hidden aria-live="polite">
+        <p class="done-label">Saved to output folder</p>
+        <p id="saved-file" class="saved-file"></p>
+        <button type="button" id="again-btn">Another track</button>
+      </section>
+
+      <p id="error-line" class="error-line" role="alert" hidden></p>
+    </article>
+  </main>
+</body>
+</html>

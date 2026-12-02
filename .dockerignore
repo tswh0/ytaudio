@@ -1,0 +1,10 @@
+.git
+.gitignore
+.venv
+__pycache__
+*.pyc
+*.m4a
+downloads
+cookies.txt
+README.md
+compose.yaml
