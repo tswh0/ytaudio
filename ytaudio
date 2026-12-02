@@ -1,0 +1,214 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+shopt -s nullglob
+
+usage() {
+  printf 'Usage: %s URL\n' "$(basename "$0")" >&2
+}
+
+die() {
+  printf 'ytaudio: %s\n' "$*" >&2
+  exit 1
+}
+
+need_cmd() {
+  command -v "$1" >/dev/null 2>&1 || die "missing required command: $1"
+}
+
+trim() {
+  local value=$1
+  value="${value#"${value%%[![:space:]]*}"}"
+  value="${value%"${value##*[![:space:]]}"}"
+  printf '%s' "$value"
+}
+
+extract_metadata() {
+  python3 - "$1" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+
+def clean(key):
+    val = data.get(key)
+    return val.strip() if isinstance(val, str) else ""
+
+title = clean("title")
+track = clean("track")
+artist = clean("artist") or clean("creator")
+uploader = clean("uploader")
+album = clean("album")
+genre = clean("genre")
+
+if not track and not artist and " - " in title:
+    artist, song = (part.strip() for part in title.split(" - ", 1))
+else:
+    song = track or title or "audio"
+    if not artist and uploader:
+        artist = uploader[:-8].strip() if uploader.endswith(" - Topic") else uploader
+
+sys.stdout.write(f"{song}\0{artist}\0{album}\0{genre}\0")
+PY
+}
+
+sanitize_filename() {
+  python3 - "$1" <<'PY'
+import re
+import sys
+
+name = sys.argv[1].strip()
+name = re.sub(r'[\\/:\*\?"<>\|\x00-\x1f]', "_", name)
+name = re.sub(r"\s+", " ", name).strip(" .")
+print(name or "audio")
+PY
+}
+
+prompt_with_default() {
+  local prompt=$1
+  local default=$2
+  local reply
+
+  if [[ -n "$default" ]]; then
+    read -r -p "$prompt [$default]: " reply
+    printf '%s' "${reply:-$default}"
+  else
+    read -r -p "$prompt: " reply
+    printf '%s' "$reply"
+  fi
+}
+
+if [[ $# -ne 1 ]]; then
+  usage
+  exit 2
+fi
+
+need_cmd yt-dlp
+need_cmd ffmpeg
+need_cmd python3
+
+downloader_args=(yt-dlp --no-playlist)
+if command -v node >/dev/null 2>&1; then
+  downloader_args+=(--js-runtimes node)
+fi
+
+url=$1
+dl_pid=""
+workdir=$(mktemp -d)
+cleanup() {
+  if [[ -n "$dl_pid" ]]; then
+    kill "$dl_pid" 2>/dev/null || true
+    wait "$dl_pid" 2>/dev/null || true
+  fi
+  rm -rf "$workdir"
+}
+trap cleanup EXIT
+
+info_json="$workdir/info.json"
+dl_log="$workdir/dl.log"
+audio_base="$workdir/audio"
+thumb_base="$workdir/thumb"
+tagged="$workdir/tagged.m4a"
+
+printf 'Reading metadata...\n' >&2
+"${downloader_args[@]}" \
+  --format 'bestaudio[ext=m4a]/bestaudio' \
+  --dump-json "$url" >"$info_json"
+
+"${downloader_args[@]}" \
+  --load-info-json "$info_json" \
+  --format 'bestaudio[ext=m4a]/bestaudio' \
+  --write-thumbnail \
+  --output "$audio_base.%(ext)s" \
+  --output "thumbnail:$thumb_base.%(ext)s" \
+  >"$dl_log" 2>&1 &
+dl_pid=$!
+
+{
+  IFS= read -r -d '' default_song
+  IFS= read -r -d '' default_artist
+  IFS= read -r -d '' default_album
+  IFS= read -r -d '' default_genre
+} < <(extract_metadata "$info_json")
+
+song=$(trim "$(prompt_with_default "Song name" "$default_song")")
+[[ -n "$song" ]] || die "song name cannot be empty"
+artist=$(trim "$(prompt_with_default "Artist" "$default_artist")")
+album=$(trim "$(prompt_with_default "Album" "${default_album:-$song}")")
+genre=$(trim "$(prompt_with_default "Genre" "$default_genre")")
+
+if [[ -n "$artist" ]]; then
+  filename=$(sanitize_filename "$artist - $song")
+else
+  filename=$(sanitize_filename "$song")
+fi
+output="$PWD/$filename.m4a"
+
+if [[ -e "$output" ]]; then
+  read -r -p "Overwrite existing file '$output'? [y/N]: " overwrite
+  case "$overwrite" in
+    y|Y|yes|YES) ;;
+    *) die "aborted" ;;
+  esac
+fi
+
+if kill -0 "$dl_pid" 2>/dev/null; then
+  printf 'Finishing download...\n' >&2
+fi
+if ! wait "$dl_pid"; then
+  dl_pid=""
+  cat "$dl_log" >&2
+  die "audio download failed"
+fi
+dl_pid=""
+
+audio_files=("$workdir"/audio.*)
+audio_file="${audio_files[0]:-}"
+[[ -n "$audio_file" ]] || die "audio download failed"
+
+thumb_files=("$workdir"/thumb.*)
+thumb_file="${thumb_files[0]:-}"
+
+if [[ "${audio_file##*.}" == "m4a" ]]; then
+  ffmpeg_audio_args=(-c:a copy)
+elif ffmpeg -hide_banner -encoders 2>/dev/null | grep -q ' aac_at '; then
+  ffmpeg_audio_args=(-c:a aac_at -b:a 256k)
+else
+  ffmpeg_audio_args=(-c:a aac -b:a 192k)
+fi
+
+metadata_args=(-metadata "title=$song")
+[[ -n "$album" ]] && metadata_args+=(-metadata "album=$album")
+[[ -n "$artist" ]] && metadata_args+=(-metadata "artist=$artist")
+[[ -n "$genre" ]] && metadata_args+=(-metadata "genre=$genre")
+
+printf 'Muxing and tagging...\n' >&2
+if [[ -n "$thumb_file" ]]; then
+  ffmpeg -hide_banner -loglevel error -y \
+    -i "$audio_file" \
+    -i "$thumb_file" \
+    -map 0:a \
+    -map 1:v:0 \
+    "${ffmpeg_audio_args[@]}" \
+    -c:v mjpeg -q:v 2 \
+    -vf "crop='min(iw,ih)':'min(iw,ih)'" \
+    -frames:v 1 \
+    -disposition:v:0 attached_pic \
+    "${metadata_args[@]}" \
+    -movflags +faststart \
+    "$tagged"
+else
+  printf 'Warning: no thumbnail found; writing audio without cover art.\n' >&2
+  ffmpeg -hide_banner -loglevel error -y \
+    -i "$audio_file" \
+    -map 0:a \
+    -vn \
+    "${ffmpeg_audio_args[@]}" \
+    "${metadata_args[@]}" \
+    -movflags +faststart \
+    "$tagged"
+fi
+
+mv -f "$tagged" "$output"
+printf 'Saved: %s\n' "$output"
