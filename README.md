@@ -15,13 +15,16 @@ Prompts for song name, artist, album, and genre using metadata extracted from th
 ## Web UI (Docker)
 
 ```sh
-OUTPUT_DIR=./downloads docker compose up -d --build
+printf 'UID=%s\nGID=%s\nOUTPUT_DIR=./downloads\n' "$(id -u)" "$(id -g)" > .env
+docker compose up -d --build
 ```
 
 Opens on `http://127.0.0.1:8080` (no authentication — put behind a reverse proxy or LAN-only).
 
 - **Output folder**: configured via `OUTPUT_DIR` in `compose.yaml` (defaults to `./downloads`, mounted at `/output`).
-- **Rootless & hardened**: runs as `${UID:-10001}:${GID:-10001}` with `read_only: true`, `/tmp` tmpfs, `cap_drop: [ALL]`, and `no-new-privileges`. Make sure your host `OUTPUT_DIR` is writable by that UID/GID.
+- **Rootless & hardened**: runs as `${UID:-10001}:${GID:-10001}` with `read_only: true`, `/tmp` tmpfs (`noexec,nosuid`), `cap_drop: [ALL]`, and `no-new-privileges`. Set `UID`/`GID` in `.env` (or `chown` your output directory) so saved files are writable.
+- **Single worker**: job state is in memory (`--workers 1`).
+- **Reverse proxy**: set `TRUSTED_PROXY=<proxy-ip>` to trust `X-Forwarded-For`/`X-Real-IP` for per-IP rate limiting.
 - **Auto-suffix**: if `<Artist> - <Song>.m4a` already exists in `OUTPUT_DIR`, saves as `<Artist> - <Song> (2).m4a`, etc.
 - **YouTube cookies (optional)**: if datacenter IPs trigger bot checks, mount a Netscape `cookies.txt` read-only and set `COOKIES_FILE`.
 

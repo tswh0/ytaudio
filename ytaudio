@@ -45,17 +45,21 @@ print(proc.pid)
 PY
 }
 
-extract_metadata_json() {
-  python3 - "$1" "${2:-0}" <<'PY'
+extract_metadata() {
+  local mode=$1
+  local info_path=$2
+  local max_duration=${3:-0}
+  python3 - "$mode" "$info_path" "$max_duration" <<'PY'
 import json
 import re
 import sys
 from urllib.parse import urlparse
 
-with open(sys.argv[1], "r", encoding="utf-8") as fh:
+mode, info_path, max_dur_raw = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(info_path, "r", encoding="utf-8") as fh:
     data = json.load(fh)
 
-max_duration = int(sys.argv[2] or 0)
+max_duration = int(max_dur_raw or 0)
 if data.get("_type") == "playlist":
     sys.stderr.write("ytaudio: playlists are not supported\n")
     sys.exit(1)
@@ -129,27 +133,18 @@ if not thumbnail:
                 thumbnail = item["url"].strip()
                 break
 
-print(json.dumps({
-    "song": song,
-    "artist": artist,
-    "album": album,
-    "genre": genre,
-    "thumbnail": thumbnail,
-    "duration": duration if isinstance(duration, (int, float)) else None,
-    "extractor": extractor,
-}))
-PY
-}
-
-extract_metadata() {
-  local meta_json
-  meta_json=$(extract_metadata_json "$1" "${MAX_DURATION:-0}")
-  python3 - "$meta_json" <<'PY'
-import json
-import sys
-
-d = json.loads(sys.argv[1])
-sys.stdout.write(f"{d['song']}\0{d['artist']}\0{d['album']}\0{d['genre']}\0")
+if mode == "json":
+    print(json.dumps({
+        "song": song,
+        "artist": artist,
+        "album": album,
+        "genre": genre,
+        "thumbnail": thumbnail,
+        "duration": duration if isinstance(duration, (int, float)) else None,
+        "extractor": extractor,
+    }))
+else:
+    sys.stdout.write(f"{song}\0{artist}\0{album}\0{genre}\0")
 PY
 }
 
@@ -161,6 +156,9 @@ import sys
 name = sys.argv[1].strip()
 name = re.sub(r'[\\/:\*\?"<>\|\x00-\x1f]', "_", name)
 name = re.sub(r"\s+", " ", name).strip(" .")
+encoded = name.encode("utf-8")
+if len(encoded) > 200:
+    name = encoded[:200].decode("utf-8", "ignore").rstrip(" .")
 print(name or "audio")
 PY
 }
@@ -201,6 +199,8 @@ start_download() {
     "${downloader_args[@]}" \
     --load-info-json "$info_json" \
     --format 'bestaudio[ext=m4a]/bestaudio' \
+    --newline \
+    --progress-template 'download:YTAUDIO_PCT:%(progress._percent_str)s' \
     --write-thumbnail \
     --output "$audio_base.%(ext)s" \
     --output "thumbnail:$thumb_base.%(ext)s"
@@ -221,7 +221,7 @@ stage_job() {
     --dump-json "$url" >"$info_json"
 
   local meta_json
-  meta_json=$(extract_metadata_json "$info_json" "${MAX_DURATION:-0}")
+  meta_json=$(extract_metadata json "$info_json" "${MAX_DURATION:-0}")
 
   local dl_pid
   dl_pid=$(start_download "$workdir")
@@ -239,26 +239,38 @@ PY
 
 finish_job() {
   finish_workdir=$1
-  local dl_pid=$2
+  finish_dl_pid=$2
   local output=$3
   local song=$4
   local artist=$5
   local album=$6
   local genre=$7
 
-  trap 'rm -rf "${finish_workdir:-}"' EXIT
+  finish_cleanup() {
+    rm -rf "${finish_workdir:-}"
+  }
+  finish_abort() {
+    if [[ -n "${finish_dl_pid:-}" ]]; then
+      kill -TERM -"$finish_dl_pid" 2>/dev/null || kill -TERM "$finish_dl_pid" 2>/dev/null || true
+    fi
+    rm -rf "${finish_workdir:-}"
+    exit 130
+  }
+  trap finish_cleanup EXIT
+  trap finish_abort INT TERM
 
   local dl_exit_file="$finish_workdir/dl.exit"
   local dl_log="$finish_workdir/dl.log"
   local tagged="$finish_workdir/tagged.m4a"
 
   while [[ ! -f "$dl_exit_file" ]]; do
-    if ! kill -0 "$dl_pid" 2>/dev/null; then
+    if ! kill -0 "$finish_dl_pid" 2>/dev/null; then
       sleep 0.2
       break
     fi
     sleep 0.2
   done
+  finish_dl_pid=""
 
   if [[ ! -f "$dl_exit_file" ]]; then
     [[ -f "$dl_log" ]] && cat "$dl_log" >&2
@@ -402,7 +414,7 @@ dl_pid=$(start_download "$workdir")
   IFS= read -r -d '' default_artist
   IFS= read -r -d '' default_album
   IFS= read -r -d '' default_genre
-} < <(extract_metadata "$info_json")
+} < <(extract_metadata nul "$info_json" "${MAX_DURATION:-0}")
 
 song=$(trim "$(prompt_with_default "Song name" "$default_song")")
 [[ -n "$song" ]] || die "song name cannot be empty"

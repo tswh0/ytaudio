@@ -3,6 +3,7 @@ services:
     build: .
     restart: unless-stopped
     init: true
+    stop_grace_period: 15s
     user: "${UID:-10001}:${GID:-10001}"
     read_only: true
     cap_drop:
@@ -20,9 +21,11 @@ services:
       MAX_CONCURRENT: "${MAX_CONCURRENT:-2}"
       MAX_JOBS: "${MAX_JOBS:-20}"
       MAX_DURATION: "${MAX_DURATION:-10800}"
+      READY_TTL: "${READY_TTL:-300}"
       RATE_LIMIT: "${RATE_LIMIT:-15}"
+      TRUSTED_PROXY: "${TRUSTED_PROXY:-}"
       COOKIES_FILE: "${COOKIES_FILE:-}"
     volumes:
       - "${OUTPUT_DIR:-./downloads}:/output"
     tmpfs:
-      - /tmp:size=2g
+      - /tmp:size=1g,noexec,nosuid

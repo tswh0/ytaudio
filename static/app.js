@@ -14,12 +14,35 @@ const genreInput = document.getElementById("genre-input");
 const cancelBtn = document.getElementById("cancel-btn");
 const saveBtn = document.getElementById("save-btn");
 const progressText = document.getElementById("progress-text");
+const meterFill = document.getElementById("meter-fill");
 const savedFile = document.getElementById("saved-file");
+const copyBtn = document.getElementById("copy-btn");
 const againBtn = document.getElementById("again-btn");
 const errorLine = document.getElementById("error-line");
+const liveStatus = document.getElementById("live-status");
+
+const ALLOWED_HOSTS = new Set([
+  "youtube.com",
+  "www.youtube.com",
+  "m.youtube.com",
+  "music.youtube.com",
+  "youtu.be",
+  "soundcloud.com",
+  "www.soundcloud.com",
+  "m.soundcloud.com",
+  "on.soundcloud.com",
+]);
+
+const POLL_RETRY_DELAYS = [1000, 2000, 3500, 5000];
+const isCoarsePointer = () => window.matchMedia("(pointer: coarse)").matches;
 
 let currentJobId = null;
 let pollTimer = null;
+let inspectAbort = null;
+
+function announce(msg) {
+  liveStatus.textContent = msg;
+}
 
 function showError(msg) {
   if (!msg) {
@@ -45,6 +68,16 @@ function formatDuration(seconds) {
   return `${m}:${String(s).padStart(2, "0")}`;
 }
 
+function setProgress(pct) {
+  if (typeof pct === "number" && Number.isFinite(pct)) {
+    meterFill.classList.remove("indeterminate");
+    meterFill.style.width = `${Math.max(4, Math.min(100, Math.round(pct)))}%`;
+  } else {
+    meterFill.style.width = "";
+    meterFill.classList.add("indeterminate");
+  }
+}
+
 function setView(view) {
   urlForm.hidden = view !== "url";
   tagForm.hidden = view !== "tag";
@@ -57,12 +90,22 @@ function setView(view) {
   }
 }
 
-function resetAll() {
+function clearJobState() {
   if (pollTimer) {
     clearTimeout(pollTimer);
     pollTimer = null;
   }
   currentJobId = null;
+  saveBtn.disabled = false;
+  setProgress(null);
+}
+
+function resetAll() {
+  if (inspectAbort) {
+    inspectAbort.abort();
+    inspectAbort = null;
+  }
+  clearJobState();
   urlInput.value = "";
   songInput.value = "";
   artistInput.value = "";
@@ -71,11 +114,27 @@ function resetAll() {
   coverImg.removeAttribute("src");
   fetchBtn.disabled = false;
   fetchBtn.textContent = "Fetch track";
-  saveBtn.disabled = false;
+  copyBtn.textContent = "Copy name";
   showError("");
   setView("url");
-  urlInput.focus();
+  if (!isCoarsePointer()) {
+    urlInput.focus();
+  }
 }
+
+function isSupportedUrl(raw) {
+  try {
+    const u = new URL(raw);
+    return (u.protocol === "http:" || u.protocol === "https:") && ALLOWED_HOSTS.has(u.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+coverImg.addEventListener("error", () => {
+  coverImg.hidden = true;
+  coverImg.removeAttribute("src");
+});
 
 pasteBtn.addEventListener("click", async () => {
   showError("");
@@ -91,7 +150,11 @@ pasteBtn.addEventListener("click", async () => {
       return;
     }
     urlInput.value = text;
-    urlInput.focus();
+    if (isSupportedUrl(text)) {
+      urlForm.requestSubmit();
+    } else {
+      urlInput.focus();
+    }
   } catch {
     showError("Clipboard access denied — paste directly into the field.");
     urlInput.focus();
@@ -107,6 +170,12 @@ urlForm.addEventListener("submit", async (ev) => {
     urlInput.focus();
     return;
   }
+  if (inspectAbort) {
+    inspectAbort.abort();
+  }
+  inspectAbort = new AbortController();
+  const timeoutId = setTimeout(() => inspectAbort.abort(), 65000);
+
   fetchBtn.disabled = true;
   fetchBtn.textContent = "Reading metadata…";
   document.body.dataset.state = "working";
@@ -115,35 +184,47 @@ urlForm.addEventListener("submit", async (ev) => {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ url }),
+      signal: inspectAbort.signal,
     });
     const data = await res.json();
     if (!res.ok) {
       throw new Error(data.error || "Could not read track metadata.");
     }
     currentJobId = data.id;
+    saveBtn.disabled = false;
     songInput.value = data.song || "";
     artistInput.value = data.artist || "";
     genreInput.value = data.genre || "";
     sourceBadge.textContent = (data.extractor || "audio").split(":")[0];
     durationText.textContent = formatDuration(data.duration);
     if (data.thumbnail) {
-      coverImg.src = data.thumbnail;
       coverImg.hidden = false;
+      coverImg.src = data.thumbnail;
     } else {
       coverImg.hidden = true;
+      coverImg.removeAttribute("src");
     }
     setView("tag");
-    songInput.focus();
+    announce("Track metadata loaded. Confirm title, artist, and genre.");
+    if (!isCoarsePointer()) {
+      songInput.focus();
+    }
   } catch (err) {
     delete document.body.dataset.state;
-    showError(err.message || "Failed to fetch track.");
+    if (err.name === "AbortError") {
+      showError("Timed out reading track metadata. Try again.");
+    } else {
+      showError(err.message || "Failed to fetch track.");
+    }
   } finally {
+    clearTimeout(timeoutId);
+    inspectAbort = null;
     fetchBtn.disabled = false;
     fetchBtn.textContent = "Fetch track";
   }
 });
 
-cancelBtn.addEventListener("click", async () => {
+cancelBtn.addEventListener("click", () => {
   const jid = currentJobId;
   resetAll();
   if (jid) {
@@ -151,7 +232,7 @@ cancelBtn.addEventListener("click", async () => {
   }
 });
 
-async function pollJob(jobId) {
+async function pollJob(jobId, retries = 0) {
   try {
     const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`);
     const data = await res.json();
@@ -159,18 +240,28 @@ async function pollJob(jobId) {
       throw new Error(data.error || "Job failed.");
     }
     if (data.status === "done") {
+      clearJobState();
       savedFile.textContent = data.filename || "Saved";
+      copyBtn.textContent = "Copy name";
       setView("done");
+      announce(`Saved ${data.filename || "track"}`);
       return;
     }
     if (data.status === "error") {
+      clearJobState();
       setView("url");
       showError(data.error || "Conversion failed.");
       return;
     }
     progressText.textContent = data.phase ? `${data.phase}…` : "Downloading & tagging…";
-    pollTimer = setTimeout(() => pollJob(jobId), 700);
+    setProgress(data.progress);
+    pollTimer = setTimeout(() => pollJob(jobId, 0), 700);
   } catch (err) {
+    if (retries < POLL_RETRY_DELAYS.length) {
+      pollTimer = setTimeout(() => pollJob(jobId, retries + 1), POLL_RETRY_DELAYS[retries]);
+      return;
+    }
+    clearJobState();
     setView("url");
     showError(err.message || "Lost connection to server.");
   }
@@ -205,12 +296,28 @@ tagForm.addEventListener("submit", async (ev) => {
       throw new Error(data.error || "Could not save track.");
     }
     progressText.textContent = "Downloading & tagging…";
+    setProgress(null);
     setView("progress");
-    pollJob(currentJobId);
+    announce("Saving track.");
+    pollJob(currentJobId, 0);
   } catch (err) {
     saveBtn.disabled = false;
     showError(err.message || "Failed to save track.");
   }
+});
+
+copyBtn.addEventListener("click", async () => {
+  const name = savedFile.textContent.trim();
+  if (!name || !navigator.clipboard || !navigator.clipboard.writeText) {
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(name);
+    copyBtn.textContent = "Copied";
+    setTimeout(() => {
+      copyBtn.textContent = "Copy name";
+    }, 1500);
+  } catch {}
 });
 
 againBtn.addEventListener("click", resetAll);

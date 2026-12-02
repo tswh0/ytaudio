@@ -11,17 +11,18 @@ import threading
 import time
 import uuid
 from collections import defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
-from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, PlainTextResponse
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
@@ -30,8 +31,10 @@ OUTPUT_DIR = Path(os.environ.get("OUTPUT_DIR", str(BASE_DIR / "downloads"))).res
 MAX_CONCURRENT = max(1, int(os.environ.get("MAX_CONCURRENT", "2")))
 MAX_JOBS = max(2, int(os.environ.get("MAX_JOBS", "20")))
 MAX_DURATION = max(0, int(os.environ.get("MAX_DURATION", "10800")))
+READY_TTL = max(60, int(os.environ.get("READY_TTL", "300")))
 JOB_TTL = max(60, int(os.environ.get("JOB_TTL", "1800")))
 RATE_LIMIT = max(0, int(os.environ.get("RATE_LIMIT", "15")))
+TRUSTED_PROXY = os.environ.get("TRUSTED_PROXY", "").strip()
 MAX_BODY_BYTES = 65536
 
 ALLOWED_HOSTS = {
@@ -46,13 +49,25 @@ ALLOWED_HOSTS = {
     "on.soundcloud.com",
 }
 
+CSP_VALUE = (
+    "default-src 'self'; "
+    "img-src 'self' data: https://*.ytimg.com https://i.ytimg.com https://*.sndcdn.com https://*.googleusercontent.com; "
+    "style-src 'self'; "
+    "script-src 'self'; "
+    "frame-ancestors 'none'"
+)
+
+PCT_RE = re.compile(r"YTAUDIO_PCT:\s*([0-9]+(?:\.[0-9]+)?)%")
+
 log = logging.getLogger("ytaudio")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
 _lock = threading.Lock()
 _jobs: dict[str, dict] = {}
-_semaphore = threading.BoundedSemaphore(MAX_CONCURRENT)
+_reserved_names: set[str] = set()
+_staging_count = 0
 _rate_hits: dict[str, deque[float]] = defaultdict(deque)
+_executor: ThreadPoolExecutor | None = None
 
 
 def _kill_pg(pid: int | None) -> None:
@@ -103,19 +118,26 @@ def _clean_tag(value: object, max_len: int = 200) -> str:
 def _sanitize_filename(name: str) -> str:
     cleaned = re.sub(r'[\\/:\*\?"<>\|\x00-\x1f]', "_", name.strip())
     cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
+    encoded = cleaned.encode("utf-8")
+    if len(encoded) > 200:
+        cleaned = encoded[:200].decode("utf-8", "ignore").rstrip(" .")
     return cleaned or "audio"
 
 
-def _unique_output_path(artist: str, song: str) -> Path:
+def _reserve_output_path(artist: str, song: str) -> Path:
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     base = _sanitize_filename(f"{artist} - {song}" if artist else song)
-    candidate = OUTPUT_DIR / f"{base}.m4a"
-    if not candidate.exists():
+    name = f"{base}.m4a"
+    candidate = OUTPUT_DIR / name
+    if name not in _reserved_names and not candidate.exists():
+        _reserved_names.add(name)
         return candidate
     index = 2
     while True:
-        candidate = OUTPUT_DIR / f"{base} ({index}).m4a"
-        if not candidate.exists():
+        name = f"{base} ({index}).m4a"
+        candidate = OUTPUT_DIR / name
+        if name not in _reserved_names and not candidate.exists():
+            _reserved_names.add(name)
             return candidate
         index += 1
 
@@ -135,11 +157,35 @@ def _check_rate_limit(client_ip: str) -> bool:
 
 
 def _client_ip(request: Request) -> str:
-    for header in ("x-real-ip", "cf-connecting-ip", "x-forwarded-for"):
-        val = request.headers.get(header)
-        if val:
-            return val.split(",")[0].strip()
-    return request.client.host if request.client else "unknown"
+    peer = request.client.host if request.client else "unknown"
+    if TRUSTED_PROXY and (TRUSTED_PROXY == "*" or peer == TRUSTED_PROXY):
+        for header in ("x-real-ip", "cf-connecting-ip", "x-forwarded-for"):
+            val = request.headers.get(header)
+            if val:
+                return val.split(",")[0].strip()
+    return peer
+
+
+def _read_progress(workdir: str | None) -> tuple[str, int | None]:
+    if not workdir:
+        return "Downloading & tagging", None
+    if os.path.isfile(os.path.join(workdir, "dl.exit")):
+        return "Tagging & embedding cover", 85
+    dl_log = os.path.join(workdir, "dl.log")
+    try:
+        with open(dl_log, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(max(0, size - 4096))
+            tail = fh.read().decode("utf-8", "ignore")
+        matches = PCT_RE.findall(tail)
+        if matches:
+            pct = min(100.0, max(0.0, float(matches[-1])))
+            scaled = int(round(pct * 0.75))
+            return f"Downloading ({int(round(pct))}%)", scaled
+    except OSError:
+        pass
+    return "Downloading", None
 
 
 def _purge_expired() -> None:
@@ -148,27 +194,91 @@ def _purge_expired() -> None:
         expired_ids = [
             jid
             for jid, job in _jobs.items()
-            if (job["status"] in ("done", "error", "ready") and now - job["updated_at"] > JOB_TTL)
+            if (job["status"] == "ready" and now - job["updated_at"] > READY_TTL)
+            or (job["status"] in ("done", "error") and now - job["updated_at"] > JOB_TTL)
             or (job["status"] == "saving" and now - job["updated_at"] > MAX_DURATION + JOB_TTL)
         ]
         for jid in expired_ids:
             job = _jobs.pop(jid)
             _cleanup_job_files(job)
+        stale_ips = [
+            ip for ip, hits in _rate_hits.items() if not hits or now - hits[-1] > 60.0
+        ]
+        for ip in stale_ips:
+            _rate_hits.pop(ip, None)
 
 
-class SecurityMiddleware(BaseHTTPMiddleware):
-    async def dispatch(self, request: Request, call_next):
-        content_length = request.headers.get("content-length")
+class SecurityMiddleware:
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("path", "")
+        method = scope.get("method", "GET").upper()
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
+
+        if path.startswith("/api/") and method in ("POST", "DELETE"):
+            origin = headers.get("origin")
+            host = headers.get("host", "").lower()
+            if origin:
+                origin_host = (urlparse(origin).netloc or "").lower()
+                if origin_host != host:
+                    resp = JSONResponse({"error": "Cross-origin request rejected."}, status_code=403)
+                    await resp(scope, receive, send)
+                    return
+            if method == "POST":
+                ctype = headers.get("content-type", "").split(";")[0].strip().lower()
+                if ctype != "application/json":
+                    resp = JSONResponse({"error": "Content-Type must be application/json."}, status_code=415)
+                    await resp(scope, receive, send)
+                    return
+
+        content_length = headers.get("content-length")
         if content_length and content_length.isdigit() and int(content_length) > MAX_BODY_BYTES:
-            return JSONResponse({"error": "Request too large."}, status_code=413)
-        response = await call_next(request)
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["Referrer-Policy"] = "no-referrer"
-        response.headers["X-Frame-Options"] = "DENY"
-        response.headers["Content-Security-Policy"] = (
-            "default-src 'self'; img-src 'self' https: data:; style-src 'self'; script-src 'self'; frame-ancestors 'none'"
-        )
-        return response
+            resp = JSONResponse({"error": "Request too large."}, status_code=413)
+            await resp(scope, receive, send)
+            return
+
+        received = 0
+        too_large = False
+
+        async def limited_receive() -> Message:
+            nonlocal received, too_large
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > MAX_BODY_BYTES:
+                    too_large = True
+                    raise ValueError("body_too_large")
+            return message
+
+        async def send_with_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                raw_headers = list(message.get("headers", []))
+                extra = [
+                    (b"x-content-type-options", b"nosniff"),
+                    (b"referrer-policy", b"no-referrer"),
+                    (b"x-frame-options", b"DENY"),
+                    (b"content-security-policy", CSP_VALUE.encode("latin-1")),
+                ]
+                if path.startswith("/static/"):
+                    extra.append((b"cache-control", b"public, max-age=3600"))
+                raw_headers.extend(extra)
+                message = {**message, "headers": raw_headers}
+            await send(message)
+
+        try:
+            await self.app(scope, limited_receive, send_with_headers)
+        except ValueError as exc:
+            if too_large or str(exc) == "body_too_large":
+                resp = JSONResponse({"error": "Request too large."}, status_code=413)
+                await resp(scope, receive, send_with_headers)
+                return
+            raise
 
 
 async def _janitor(stop_event: asyncio.Event) -> None:
@@ -181,16 +291,22 @@ async def _janitor(stop_event: asyncio.Event) -> None:
 
 @asynccontextmanager
 async def lifespan(_app: Starlette):
+    global _executor
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    _executor = ThreadPoolExecutor(max_workers=MAX_CONCURRENT, thread_name_prefix="ytaudio")
     stop_event = asyncio.Event()
     task = asyncio.create_task(_janitor(stop_event))
     yield
     stop_event.set()
     await task
+    if _executor:
+        _executor.shutdown(wait=False, cancel_futures=True)
+        _executor = None
     with _lock:
         for job in list(_jobs.values()):
             _cleanup_job_files(job)
         _jobs.clear()
+        _reserved_names.clear()
 
 
 def _run_stage(workdir: str, url: str) -> dict:
@@ -212,16 +328,6 @@ def _run_stage(workdir: str, url: str) -> dict:
 
 
 def _run_finish(job_id: str, output_path: Path, song: str, artist: str, genre: str) -> None:
-    acquired = _semaphore.acquire(timeout=300)
-    if not acquired:
-        with _lock:
-            job = _jobs.get(job_id)
-            if job:
-                job["status"] = "error"
-                job["error"] = "Server busy; try again shortly."
-                job["updated_at"] = time.monotonic()
-                _cleanup_job_files(job)
-        return
     try:
         with _lock:
             job = _jobs.get(job_id)
@@ -263,6 +369,7 @@ def _run_finish(job_id: str, output_path: Path, song: str, artist: str, genre: s
             else:
                 job["status"] = "done"
                 job["phase"] = "Saved"
+                job["progress"] = 100
                 job["filename"] = output_path.name
                 log.info("job=%s saved file=%s ip=%s", job_id, output_path.name, job["ip"])
     except Exception as exc:
@@ -274,7 +381,8 @@ def _run_finish(job_id: str, output_path: Path, song: str, artist: str, genre: s
                 job["updated_at"] = time.monotonic()
                 _cleanup_job_files(job)
     finally:
-        _semaphore.release()
+        with _lock:
+            _reserved_names.discard(output_path.name)
 
 
 async def index(_request: Request):
@@ -286,6 +394,7 @@ async def healthz(_request: Request):
 
 
 async def inspect_url(request: Request):
+    global _staging_count
     ip = _client_ip(request)
     if not _check_rate_limit(ip):
         return JSONResponse({"error": "Too many requests. Wait a moment."}, status_code=429, headers={"Retry-After": "30"})
@@ -294,6 +403,8 @@ async def inspect_url(request: Request):
         body = await request.json()
     except Exception:
         return JSONResponse({"error": "Invalid JSON body."}, status_code=400)
+    if not isinstance(body, dict):
+        return JSONResponse({"error": "JSON body must be an object."}, status_code=400)
 
     try:
         url = _validate_url(str(body.get("url", "")))
@@ -301,9 +412,11 @@ async def inspect_url(request: Request):
         return JSONResponse({"error": str(exc)}, status_code=400)
 
     with _lock:
-        active = sum(1 for j in _jobs.values() if j["status"] in ("ready", "saving"))
-        if active >= MAX_JOBS:
+        active = sum(1 for j in _jobs.values() if j["status"] in ("ready", "saving")) + _staging_count
+        staged = sum(1 for j in _jobs.values() if j["status"] == "ready") + _staging_count
+        if active >= MAX_JOBS or staged >= MAX_CONCURRENT * 2:
             return JSONResponse({"error": "Too many active jobs. Try again shortly."}, status_code=429)
+        _staging_count += 1
 
     workdir = tempfile.mkdtemp(prefix="ytaudio-")
     try:
@@ -311,6 +424,9 @@ async def inspect_url(request: Request):
     except Exception as exc:
         shutil.rmtree(workdir, ignore_errors=True)
         return JSONResponse({"error": str(exc)}, status_code=400)
+    finally:
+        with _lock:
+            _staging_count -= 1
 
     job_id = uuid.uuid4().hex[:12]
     with _lock:
@@ -322,6 +438,7 @@ async def inspect_url(request: Request):
             "dl_pid": meta["dl_pid"],
             "status": "ready",
             "phase": "Ready to confirm",
+            "progress": None,
             "filename": None,
             "error": None,
             "updated_at": time.monotonic(),
@@ -346,6 +463,8 @@ async def save_job(request: Request):
         body = await request.json()
     except Exception:
         return JSONResponse({"error": "Invalid JSON body."}, status_code=400)
+    if not isinstance(body, dict):
+        return JSONResponse({"error": "JSON body must be an object."}, status_code=400)
 
     song = _clean_tag(body.get("song"))
     artist = _clean_tag(body.get("artist"))
@@ -359,18 +478,21 @@ async def save_job(request: Request):
             return JSONResponse({"error": "Session expired. Fetch the URL again."}, status_code=404)
         if job["status"] != "ready":
             return JSONResponse({"error": "Job already submitted."}, status_code=409)
-        output_path = _unique_output_path(artist, song)
+        output_path = _reserve_output_path(artist, song)
         job["status"] = "saving"
         job["phase"] = "Queued"
+        job["progress"] = None
         job["filename"] = output_path.name
         job["updated_at"] = time.monotonic()
 
-    thread = threading.Thread(
-        target=_run_finish,
-        args=(job_id, output_path, song, artist, genre),
-        daemon=True,
-    )
-    thread.start()
+    if _executor is not None:
+        _executor.submit(_run_finish, job_id, output_path, song, artist, genre)
+    else:
+        threading.Thread(
+            target=_run_finish,
+            args=(job_id, output_path, song, artist, genre),
+            daemon=True,
+        ).start()
 
     return JSONResponse({"id": job_id, "status": "saving", "filename": output_path.name}, status_code=202)
 
@@ -381,15 +503,29 @@ async def job_status(request: Request):
         job = _jobs.get(job_id)
         if not job:
             return JSONResponse({"error": "Job not found."}, status_code=404)
-        return JSONResponse(
-            {
-                "id": job["id"],
-                "status": job["status"],
-                "phase": job["phase"],
-                "filename": job["filename"],
-                "error": job["error"],
-            }
-        )
+        status = job["status"]
+        phase = job["phase"]
+        progress = job["progress"]
+        workdir = job["workdir"]
+        filename = job["filename"]
+        error = job["error"]
+
+    if status == "saving" and workdir:
+        live_phase, live_pct = _read_progress(workdir)
+        if live_pct is not None:
+            phase = live_phase
+            progress = live_pct
+
+    return JSONResponse(
+        {
+            "id": job_id,
+            "status": status,
+            "phase": phase,
+            "progress": progress,
+            "filename": filename,
+            "error": error,
+        }
+    )
 
 
 async def cancel_job(request: Request):
