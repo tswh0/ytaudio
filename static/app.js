@@ -180,7 +180,7 @@ urlForm.addEventListener("submit", async (ev) => {
   fetchBtn.textContent = "Reading metadata…";
   document.body.dataset.state = "working";
   try {
-    const res = await fetch("/api/inspect", {
+    const res = await fetch("api/inspect", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ url }),
@@ -228,13 +228,13 @@ cancelBtn.addEventListener("click", () => {
   const jid = currentJobId;
   resetAll();
   if (jid) {
-    fetch(`/api/jobs/${encodeURIComponent(jid)}`, { method: "DELETE" }).catch(() => {});
+    fetch(`api/jobs/${encodeURIComponent(jid)}`, { method: "DELETE" }).catch(() => {});
   }
 });
 
 async function pollJob(jobId, retries = 0) {
   try {
-    const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`);
+    const res = await fetch(`api/jobs/${encodeURIComponent(jobId)}`);
     const data = await res.json();
     if (!res.ok) {
       throw new Error(data.error || "Job failed.");
@@ -282,7 +282,7 @@ tagForm.addEventListener("submit", async (ev) => {
   }
   saveBtn.disabled = true;
   try {
-    const res = await fetch(`/api/jobs/${encodeURIComponent(currentJobId)}/save`, {
+    const res = await fetch(`api/jobs/${encodeURIComponent(currentJobId)}/save`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
