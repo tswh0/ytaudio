@@ -15,7 +15,8 @@ Prompts for song name, artist, album, and genre using metadata extracted from th
 ## Web UI (Docker)
 
 ```sh
-printf 'UID=%s\nGID=%s\nOUTPUT_DIR=./downloads\n' "$(id -u)" "$(id -g)" > .env
+cp .env.example .env
+# set UID/GID (e.g. $(id -u)/$(id -g)) and OUTPUT_DIR in .env
 docker compose up -d --build
 ```
 
