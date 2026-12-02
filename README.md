@@ -12,7 +12,7 @@ Download audio from YouTube and SoundCloud as tagged `.m4a` files with square co
 ## Usage
 
 ```sh
-./ytaudio <URL>
+./ytaudio [-w|--wait] <URL>
 ```
 
-Prompts for song name, artist, album, and genre using metadata extracted from the source, while downloading the audio and thumbnail in the background. Outputs `<Artist> - <Song>.m4a` (or `<Song>.m4a`) in the current directory.
+Prompts for song name, artist, album, and genre using metadata extracted from the source (including SoundCloud uploader usernames) while downloading the audio and thumbnail in the background. Once prompts are confirmed, the download and tagging job detaches into its own session so it survives terminal crashes and logs to `~/.cache/ytaudio.log`. Pass `-w`/`--wait` to stay in the foreground until finished.

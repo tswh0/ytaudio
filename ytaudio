@@ -4,7 +4,7 @@ set -euo pipefail
 shopt -s nullglob
 
 usage() {
-  printf 'Usage: %s URL\n' "$(basename "$0")" >&2
+  printf 'Usage: %s [-w|--wait] URL\n' "$(basename "$0")" >&2
 }
 
 die() {
@@ -23,10 +23,35 @@ trim() {
   printf '%s' "$value"
 }
 
+detach_run() {
+  local log_path=$1
+  shift
+  python3 - "$log_path" "$@" <<'PY'
+import os
+import subprocess
+import sys
+
+log_path = sys.argv[1]
+cmd = sys.argv[2:]
+with open(log_path, "ab") as log_fh:
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=log_fh,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+        close_fds=True,
+    )
+print(proc.pid)
+PY
+}
+
 extract_metadata() {
   python3 - "$1" <<'PY'
 import json
+import re
 import sys
+from urllib.parse import urlparse
 
 with open(sys.argv[1], "r", encoding="utf-8") as fh:
     data = json.load(fh)
@@ -35,19 +60,54 @@ def clean(key):
     val = data.get(key)
     return val.strip() if isinstance(val, str) else ""
 
+def norm_artist(value):
+    return re.sub(r"\s*，\s*", ", ", value).strip()
+
+def sc_handle(url):
+    if not url:
+        return ""
+    parts = [p for p in urlparse(url).path.split("/") if p]
+    if not parts:
+        return ""
+    slug = parts[0]
+    if re.fullmatch(r"user-\d+", slug):
+        return ""
+    return slug
+
+extractor = clean("extractor").lower()
 title = clean("title")
 track = clean("track")
-artist = clean("artist") or clean("creator")
-uploader = clean("uploader")
+artists = data.get("artists")
+if isinstance(artists, list):
+    artist = ", ".join(a.strip() for a in artists if isinstance(a, str) and a.strip())
+else:
+    artist = ""
+artist = norm_artist(artist or clean("artist") or clean("creator"))
+uploader = clean("uploader") or clean("channel")
+if uploader.endswith(" - Topic"):
+    uploader = uploader[:-8].strip()
 album = clean("album")
 genre = clean("genre")
 
-if not track and not artist and " - " in title:
-    artist, song = (part.strip() for part in title.split(" - ", 1))
-else:
+if extractor.startswith("soundcloud"):
+    handle = sc_handle(clean("uploader_url") or clean("webpage_url"))
+    if not artist:
+        artist = uploader or handle
     song = track or title or "audio"
-    if not artist and uploader:
-        artist = uploader[:-8].strip() if uploader.endswith(" - Topic") else uploader
+    if not artist and " - " in song:
+        artist, song = (part.strip() for part in song.split(" - ", 1))
+else:
+    if not track and not artist and " - " in title:
+        artist, song = (part.strip() for part in title.split(" - ", 1))
+    else:
+        song = track or title or "audio"
+        if not artist:
+            artist = uploader
+
+if artist and " - " in song:
+    prefix, rest = song.split(" - ", 1)
+    if prefix.strip().lower() == artist.lower() and rest.strip():
+        song = rest.strip()
 
 sys.stdout.write(f"{song}\0{artist}\0{album}\0{genre}\0")
 PY
@@ -79,6 +139,123 @@ prompt_with_default() {
   fi
 }
 
+finish_job() {
+  finish_workdir=$1
+  local dl_pid=$2
+  local output=$3
+  local song=$4
+  local artist=$5
+  local album=$6
+  local genre=$7
+
+  trap 'rm -rf "${finish_workdir:-}"' EXIT
+
+  local dl_exit_file="$finish_workdir/dl.exit"
+  local dl_log="$finish_workdir/dl.log"
+  local tagged="$finish_workdir/tagged.m4a"
+
+  while [[ ! -f "$dl_exit_file" ]]; do
+    if ! kill -0 "$dl_pid" 2>/dev/null; then
+      sleep 0.2
+      break
+    fi
+    sleep 0.2
+  done
+
+  if [[ ! -f "$dl_exit_file" ]]; then
+    [[ -f "$dl_log" ]] && cat "$dl_log" >&2
+    die "download process exited unexpectedly"
+  fi
+
+  local dl_status
+  dl_status=$(cat "$dl_exit_file")
+  if [[ "$dl_status" != "0" ]]; then
+    [[ -f "$dl_log" ]] && cat "$dl_log" >&2
+    die "audio download failed (exit $dl_status)"
+  fi
+
+  local audio_files=("$finish_workdir"/audio.*)
+  local audio_file="${audio_files[0]:-}"
+  [[ -n "$audio_file" ]] || die "audio download failed"
+
+  local thumb_files=("$finish_workdir"/thumb.*)
+  local thumb_file="${thumb_files[0]:-}"
+
+  local ffmpeg_audio_args
+  if [[ "${audio_file##*.}" == "m4a" ]]; then
+    ffmpeg_audio_args=(-c:a copy)
+  elif ffmpeg -hide_banner -encoders 2>/dev/null | grep -q ' aac_at '; then
+    ffmpeg_audio_args=(-c:a aac_at -b:a 256k)
+  else
+    ffmpeg_audio_args=(-c:a aac -b:a 192k)
+  fi
+
+  local metadata_args=(-metadata "title=$song")
+  [[ -n "$album" ]] && metadata_args+=(-metadata "album=$album")
+  [[ -n "$artist" ]] && metadata_args+=(-metadata "artist=$artist")
+  [[ -n "$genre" ]] && metadata_args+=(-metadata "genre=$genre")
+
+  if [[ -n "$thumb_file" ]]; then
+    ffmpeg -hide_banner -loglevel error -y \
+      -i "$audio_file" \
+      -i "$thumb_file" \
+      -map 0:a \
+      -map 1:v:0 \
+      "${ffmpeg_audio_args[@]}" \
+      -c:v mjpeg -q:v 2 \
+      -vf "crop='min(iw,ih)':'min(iw,ih)'" \
+      -frames:v 1 \
+      -disposition:v:0 attached_pic \
+      "${metadata_args[@]}" \
+      -movflags +faststart \
+      "$tagged"
+  else
+    printf '[%s] Warning: no thumbnail found; writing audio without cover art.\n' "$(date '+%Y-%m-%d %H:%M:%S')" >&2
+    ffmpeg -hide_banner -loglevel error -y \
+      -i "$audio_file" \
+      -map 0:a \
+      -vn \
+      "${ffmpeg_audio_args[@]}" \
+      "${metadata_args[@]}" \
+      -movflags +faststart \
+      "$tagged"
+  fi
+
+  mv -f "$tagged" "$output"
+  printf '[%s] Saved: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$output"
+}
+
+if [[ "${1:-}" == "--finish" ]]; then
+  shift
+  finish_job "$@"
+  exit 0
+fi
+
+wait_mode=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -w|--wait)
+      wait_mode=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --)
+      shift
+      break
+      ;;
+    -*)
+      usage
+      exit 2
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
 if [[ $# -ne 1 ]]; then
   usage
   exit 2
@@ -88,6 +265,7 @@ need_cmd yt-dlp
 need_cmd ffmpeg
 need_cmd python3
 
+script_path=$(python3 -c 'import os, shutil, sys; p = sys.argv[1]; print(os.path.abspath(shutil.which(p) or p))' "$0")
 downloader_args=(yt-dlp --no-playlist)
 if command -v node >/dev/null 2>&1; then
   downloader_args+=(--js-runtimes node)
@@ -98,8 +276,7 @@ dl_pid=""
 workdir=$(mktemp -d)
 cleanup() {
   if [[ -n "$dl_pid" ]]; then
-    kill "$dl_pid" 2>/dev/null || true
-    wait "$dl_pid" 2>/dev/null || true
+    kill -TERM -"$dl_pid" 2>/dev/null || kill -TERM "$dl_pid" 2>/dev/null || true
   fi
   rm -rf "$workdir"
 }
@@ -107,23 +284,22 @@ trap cleanup EXIT
 
 info_json="$workdir/info.json"
 dl_log="$workdir/dl.log"
+dl_exit_file="$workdir/dl.exit"
 audio_base="$workdir/audio"
 thumb_base="$workdir/thumb"
-tagged="$workdir/tagged.m4a"
 
 printf 'Reading metadata...\n' >&2
 "${downloader_args[@]}" \
   --format 'bestaudio[ext=m4a]/bestaudio' \
   --dump-json "$url" >"$info_json"
 
-"${downloader_args[@]}" \
+dl_pid=$(detach_run "$dl_log" bash -c 'exit_file=$1; shift; "$@"; status=$?; printf "%s\n" "$status" >"$exit_file.tmp" && mv -f "$exit_file.tmp" "$exit_file"' _ "$dl_exit_file" \
+  "${downloader_args[@]}" \
   --load-info-json "$info_json" \
   --format 'bestaudio[ext=m4a]/bestaudio' \
   --write-thumbnail \
   --output "$audio_base.%(ext)s" \
-  --output "thumbnail:$thumb_base.%(ext)s" \
-  >"$dl_log" 2>&1 &
-dl_pid=$!
+  --output "thumbnail:$thumb_base.%(ext)s")
 
 {
   IFS= read -r -d '' default_song
@@ -153,62 +329,15 @@ if [[ -e "$output" ]]; then
   esac
 fi
 
-if kill -0 "$dl_pid" 2>/dev/null; then
-  printf 'Finishing download...\n' >&2
-fi
-if ! wait "$dl_pid"; then
-  dl_pid=""
-  cat "$dl_log" >&2
-  die "audio download failed"
-fi
-dl_pid=""
-
-audio_files=("$workdir"/audio.*)
-audio_file="${audio_files[0]:-}"
-[[ -n "$audio_file" ]] || die "audio download failed"
-
-thumb_files=("$workdir"/thumb.*)
-thumb_file="${thumb_files[0]:-}"
-
-if [[ "${audio_file##*.}" == "m4a" ]]; then
-  ffmpeg_audio_args=(-c:a copy)
-elif ffmpeg -hide_banner -encoders 2>/dev/null | grep -q ' aac_at '; then
-  ffmpeg_audio_args=(-c:a aac_at -b:a 256k)
+if [[ "$wait_mode" -eq 1 ]]; then
+  trap - EXIT
+  printf 'Finishing download and tagging...\n' >&2
+  finish_job "$workdir" "$dl_pid" "$output" "$song" "$artist" "$album" "$genre"
 else
-  ffmpeg_audio_args=(-c:a aac -b:a 192k)
+  log_dir="${XDG_CACHE_HOME:-$HOME/.cache}"
+  mkdir -p "$log_dir"
+  log_file="$log_dir/ytaudio.log"
+  trap - EXIT
+  worker_pid=$(detach_run "$log_file" "$script_path" --finish "$workdir" "$dl_pid" "$output" "$song" "$artist" "$album" "$genre")
+  printf 'Running in background (PID %s) -> %s\nLog: %s\n' "$worker_pid" "$output" "$log_file"
 fi
-
-metadata_args=(-metadata "title=$song")
-[[ -n "$album" ]] && metadata_args+=(-metadata "album=$album")
-[[ -n "$artist" ]] && metadata_args+=(-metadata "artist=$artist")
-[[ -n "$genre" ]] && metadata_args+=(-metadata "genre=$genre")
-
-printf 'Muxing and tagging...\n' >&2
-if [[ -n "$thumb_file" ]]; then
-  ffmpeg -hide_banner -loglevel error -y \
-    -i "$audio_file" \
-    -i "$thumb_file" \
-    -map 0:a \
-    -map 1:v:0 \
-    "${ffmpeg_audio_args[@]}" \
-    -c:v mjpeg -q:v 2 \
-    -vf "crop='min(iw,ih)':'min(iw,ih)'" \
-    -frames:v 1 \
-    -disposition:v:0 attached_pic \
-    "${metadata_args[@]}" \
-    -movflags +faststart \
-    "$tagged"
-else
-  printf 'Warning: no thumbnail found; writing audio without cover art.\n' >&2
-  ffmpeg -hide_banner -loglevel error -y \
-    -i "$audio_file" \
-    -map 0:a \
-    -vn \
-    "${ffmpeg_audio_args[@]}" \
-    "${metadata_args[@]}" \
-    -movflags +faststart \
-    "$tagged"
-fi
-
-mv -f "$tagged" "$output"
-printf 'Saved: %s\n' "$output"
